@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
@@ -52,8 +54,7 @@ class PayWayService
      * Build the full, signed field set for a Purchase request.
      *
      * @param  array{tran_id:string, amount:int, name:string, account_number:string}  $input
-     * @return array<string,string|int> fields to render as hidden inputs and
-     *                                   auto-submit to PayWay's checkout URL
+     * @return array<string,string|int>
      */
     public function buildPurchasePayload(array $input): array
     {
@@ -66,7 +67,7 @@ class PayWayService
         $email = '';
         $phone = '';
         $type = 'purchase';
-        $paymentOption = ''; // let the customer pick on PayWay's page
+        $paymentOption = ''; // let PayWay decide / customer pick
         $shipping = '0';
 
         $items = base64_encode(json_encode([[
@@ -156,24 +157,67 @@ class PayWayService
     }
 
     /**
-     * Server-to-server reconciliation call. Used as a fallback whenever the
-     * browser lands on the success page before (or without) a callback
-     * having arrived — we never trust the redirect alone.
+     * Server-to-server Purchase call. PayWay answers with JSON (KHQR string,
+     * QR image, ABA PAY deeplink) which the controller renders on our own
+     * page. Never throws on a PayWay rejection (e.g. KHR amount <= 100):
+     * the caller inspects ['status']['code'] and shows a friendly error.
+     */
+    public function purchase(array $input): array
+    {
+        $payload = $this->buildPurchasePayload($input);
+
+        try {
+            $response = $this->http()->post($this->checkoutUrl(), $payload);
+        } catch (ConnectionException $e) {
+            Log::error('payway.purchase.connection_error', [
+                'tran_id' => $input['tran_id'],
+                'error' => $e->getMessage(),
+            ]);
+
+            return ['status' => ['code' => 'connection_error', 'message' => 'Could not reach PayWay. Please try again.']];
+        }
+
+        if ($response->failed()) {
+            Log::warning('payway.purchase.http_error', [
+                'tran_id' => $input['tran_id'],
+                'status' => $response->status(),
+                'body' => $response->json() ?? $response->body(),
+            ]);
+        }
+
+        return $response->json() ?? [
+            'status' => ['code' => 'invalid_response', 'message' => 'PayWay returned an unexpected response.'],
+        ];
+    }
+
+    /**
+     * Server-to-server verification call. Used by the callback and the
+     * success page — we never trust a redirect or a webhook body alone.
+     * Returns [] if PayWay can't be reached, leaving the transaction pending.
      */
     public function checkTransaction(string $tranId): array
     {
         $reqTime = now('UTC')->format('YmdHis');
         $hash = $this->sign($reqTime.$this->merchantId.$tranId);
 
-        $response = Http::asJson()
-            ->timeout(10)
-            ->retry(2, 300)
-            ->post("{$this->baseUrl}/api/payment-gateway/v1/payments/check-transaction-2", [
-                'req_time' => $reqTime,
-                'merchant_id' => $this->merchantId,
+        try {
+            $response = $this->http()->post(
+                "{$this->baseUrl}/api/payment-gateway/v1/payments/check-transaction-2",
+                [
+                    'req_time' => $reqTime,
+                    'merchant_id' => $this->merchantId,
+                    'tran_id' => $tranId,
+                    'hash' => $hash,
+                ]
+            );
+        } catch (ConnectionException $e) {
+            Log::error('payway.check_transaction.connection_error', [
                 'tran_id' => $tranId,
-                'hash' => $hash,
+                'error' => $e->getMessage(),
             ]);
+
+            return [];
+        }
 
         if ($response->failed()) {
             Log::warning('payway.check_transaction.http_error', [
@@ -184,24 +228,23 @@ class PayWayService
 
         return $response->json() ?? [];
     }
-    public function purchase(array $input): array
+
+    /**
+     * Shared HTTP client: JSON, 10s timeout, retries only on network
+     * failures (not on 4xx rejections), and an optional local CA bundle
+     * for Windows/WAMP (PAYWAY_CA_BUNDLE, unset on Render/Linux).
+     */
+    protected function http(): PendingRequest
     {
-        $payload = $this->buildPurchasePayload($input);
-
-        $response = Http::asJson()
+        return Http::asJson()
             ->timeout(10)
-            ->retry(2, 300)
-            ->post($this->checkoutUrl(), $payload);
-
-        if ($response->failed()) {
-            Log::warning('payway.purchase.http_error', [
-                'tran_id' => $input['tran_id'],
-                'status' => $response->status(),
-            ]);
-        }
-
-        return $response->json() ?? [];
+            ->retry(2, 300, fn ($exception) => $exception instanceof ConnectionException, throw: false)
+            ->when(
+                config('payway.ca_bundle'),
+                fn ($http, $bundle) => $http->withOptions(['verify' => $bundle])
+            );
     }
+
     protected function sign(string $data): string
     {
         return base64_encode(hash_hmac('sha512', $data, $this->apiKey, true));
