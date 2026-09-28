@@ -67,7 +67,7 @@ class PayWayService
         $email = '';
         $phone = '';
         $type = 'purchase';
-        $paymentOption = ''; // let PayWay decide / customer pick
+        $paymentOption = 'abapay_khqr'; // let PayWay decide / customer pick
         $shipping = '0';
 
         $items = base64_encode(json_encode([[
